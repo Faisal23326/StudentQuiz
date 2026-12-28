@@ -7,9 +7,11 @@ from groq import Groq
 
 load_dotenv()
 
+MODEL_ID = "openai/gpt-oss-120b"
+
 st.set_page_config(page_title="AI Quiz Generator", page_icon="🧠", layout="centered")
 st.title("🧠 AI Quiz Generator")
-st.caption("Generate interactive multiple-choice quizzes using Groq's free-tier models.")
+st.caption(f"Powered by Groq • Model: `{MODEL_ID}`")
 
 # Sidebar configuration
 with st.sidebar:
@@ -20,52 +22,71 @@ with st.sidebar:
         type="password",
         help="Get a key from console.groq.com or set GROQ_API_KEY in a .env file.",
     )
-    model = st.selectbox(
-        "Model",
-        options=[
-            "openai/gpt-oss-20b",
-            "openai/gpt-oss-120b",
-            "qwen/qwen3.8-27b",
-            "llama-3.1-8b-instant",
-        ],
+    st.text_input("Model", value=MODEL_ID, disabled=True)
+    reasoning_effort = st.selectbox(
+        "Reasoning effort",
+        options=["low", "medium", "high"],
         index=0,
-        help="Availability and rate limits depend on Groq's current free-tier catalog.",
+        help="Lower effort is faster and uses fewer tokens per request.",
     )
     num_questions = st.slider("Number of questions", min_value=3, max_value=10, value=5)
     difficulty = st.selectbox("Difficulty", ["Easy", "Medium", "Hard"], index=1)
 
 
-def extract_json_array(text: str) -> list[dict]:
-    """Parse JSON array safely even if wrapped in markdown code fences."""
+def extract_quiz_items(text: str) -> list[dict]:
+    """Parse JSON quiz items from either a JSON object wrapper or a raw JSON array."""
     cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", text.strip(), flags=re.MULTILINE)
     data = json.loads(cleaned)
-    if not isinstance(data, list) or not data:
-        raise ValueError("Model did not return a non-empty JSON list.")
-    return data
+
+    if isinstance(data, dict) and isinstance(data.get("questions"), list):
+        items = data["questions"]
+    elif isinstance(data, list):
+        items = data
+    else:
+        raise ValueError("Model output did not contain a 'questions' list.")
+
+    if not items:
+        raise ValueError("Model returned an empty quiz list.")
+    return items
 
 
-def generate_quiz(client: Groq, model_name: str, topic: str, count: int, level: str) -> list[dict]:
+def generate_quiz(
+    client: Groq,
+    topic: str,
+    count: int,
+    level: str,
+    effort: str,
+) -> list[dict]:
     prompt = f"""
 Create {count} multiple-choice quiz questions about "{topic}" at {level} difficulty.
-Return ONLY a valid JSON array. Do not include commentary or markdown fences.
-Each item must match this exact schema:
+Return ONLY a valid JSON object matching this exact schema:
 {{
-  "question": "string",
-  "options": ["A) ...", "B) ...", "C) ...", "D) ..."],
-  "answer": "A) ...",
-  "explanation": "short explanation"
+  "questions": [
+    {{
+      "question": "string",
+      "options": ["A) ...", "B) ...", "C) ...", "D) ..."],
+      "answer": "A) ...",
+      "explanation": "short explanation"
+    }}
+  ]
 }}
 """
     response = client.chat.completions.create(
-        model=model_name,
+        model=MODEL_ID,
         temperature=0.4,
+        reasoning_effort=effort,
+        reasoning_format="hidden",
+        response_format={"type": "json_object"},
         messages=[
-            {"role": "system", "content": "You are a precise quiz generator that outputs strict JSON."},
+            {
+                "role": "system",
+                "content": "You are a precise quiz generator that outputs strict JSON objects only.",
+            },
             {"role": "user", "content": prompt},
         ],
     )
     content = response.choices[0].message.content or ""
-    return extract_json_array(content)
+    return extract_quiz_items(content)
 
 
 # Session state
@@ -74,7 +95,10 @@ if "quiz" not in st.session_state:
 if "submitted" not in st.session_state:
     st.session_state.submitted = False
 
-topic = st.text_input("Quiz topic", placeholder="e.g., Central banking basics, Python lists, World history")
+topic = st.text_input(
+    "Quiz topic",
+    placeholder="e.g., Central banking basics, Python lists, World history",
+)
 
 if st.button("Generate Quiz", type="primary"):
     if not api_key.strip():
@@ -86,7 +110,11 @@ if st.button("Generate Quiz", type="primary"):
             try:
                 groq_client = Groq(api_key=api_key.strip())
                 st.session_state.quiz = generate_quiz(
-                    groq_client, model, topic.strip(), num_questions, difficulty
+                    groq_client,
+                    topic.strip(),
+                    num_questions,
+                    difficulty,
+                    reasoning_effort,
                 )
                 st.session_state.submitted = False
             except Exception as exc:
